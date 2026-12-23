@@ -114,6 +114,90 @@ function createMcpServer(): McpServer {
     }
   );
 
+  // Update an existing task
+  server.registerTool(
+    "update_task",
+    {
+      title: "Update task",
+      description:
+        "Update an existing ClientFlow task. Only supplied fields are changed. Use task_id to identify the task.",
+      inputSchema: {
+        task_id: z.number().int().positive(),
+        title: z.string().min(1).optional(),
+        description: z.string().optional(),
+        client_id: z.number().int().positive().nullable().optional(),
+        priority: z.enum(["Low", "Medium", "High"]).optional(),
+        status: z.enum(["Pending", "In Progress", "Completed"]).optional(),
+        due_date: z.string().nullable().optional()
+      }
+    },
+    async ({
+      task_id,
+      title,
+      description,
+      client_id,
+      priority,
+      status,
+      due_date
+    }) => {
+      const existingTask = await queryOne<Task>(
+        "SELECT * FROM tasks WHERE id = $1",
+        [task_id]
+      );
+
+      if (!existingTask) {
+        return {
+          isError: true,
+          content: [{ type: "text", text: "Task not found." }]
+        };
+      }
+
+      if (client_id !== undefined && client_id !== null) {
+        const client = await queryOne<{ id: number }>(
+          "SELECT id FROM clients WHERE id = $1",
+          [client_id]
+        );
+
+        if (!client) {
+          return {
+            isError: true,
+            content: [{ type: "text", text: "Client not found." }]
+          };
+        }
+      }
+
+      const result = await pool.query(
+        `UPDATE tasks
+         SET title = COALESCE($1, title),
+             description = COALESCE($2, description),
+             client_id = CASE WHEN $3::boolean THEN $4 ELSE client_id END,
+             priority = COALESCE($5, priority),
+             status = COALESCE($6, status),
+             due_date = CASE WHEN $7::boolean THEN $8::timestamp ELSE due_date END,
+             updated_at = CURRENT_TIMESTAMP
+         WHERE id = $9
+         RETURNING *`,
+        [
+          title ?? null,
+          description ?? null,
+          client_id !== undefined,
+          client_id ?? null,
+          priority ?? null,
+          status ?? null,
+          due_date !== undefined,
+          due_date ?? null,
+          task_id
+        ]
+      );
+
+      return {
+        content: [
+          { type: "text", text: JSON.stringify(result.rows[0], null, 2) }
+        ]
+      };
+    }
+  );
+
   // Get one client's workspace
   server.registerTool(
     "get_client_workspace",
