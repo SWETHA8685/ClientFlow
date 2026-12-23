@@ -3,6 +3,26 @@
 ClientFlow is a modern full-stack client relationship and task management platform designed to help businesses organize client information, manage tasks, and track daily operations from a centralized dashboard.
 
 It also supports **Model Context Protocol (MCP)**, allowing external AI assistants such as Claude to interact with business data through structured tools.
+## 🚀 Live Demo
+
+**Live Application:** https://clientflow-1-j2p1.onrender.com/
+
+**Backend API:** https://clientflow-mczl.onrender.com/
+
+## 🤖 Claude MCP Integration
+
+ClientFlow integrates with Claude through the Model Context Protocol (MCP).
+
+Claude can:
+- Create client records.
+- List saved clients.
+- Create tasks linked to clients.
+- Retrieve client workspaces.
+- Update existing tasks.
+
+**MCP Endpoint:** https://clientflow-mczl.onrender.com/mcp
+
+
 
 ## 🚀 Features
 
