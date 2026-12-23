@@ -1,144 +1,81 @@
-
 import "dotenv/config";
-import fs from "node:fs";
-import path from "node:path";
-import initSqlJs, { type Database, type SqlJsStatic } from "sql.js";
+import { Pool } from "pg";
 
-let SQL: SqlJsStatic;
-let db: Database;
-let databasePath = "";
+if (!process.env.DATABASE_URL) {
+  throw new Error("DATABASE_URL is missing from the environment variables.");
+}
+
+export const pool = new Pool({
+  connectionString: process.env.DATABASE_URL,
+  ssl: {
+    rejectUnauthorized: false
+  }
+});
 
 export async function connectDatabase(): Promise<void> {
-  SQL = await initSqlJs();
-
-  databasePath = path.resolve(
-    process.cwd(),
-    process.env.DB_PATH ?? "./data/clientflow.sqlite"
-  );
-
-  fs.mkdirSync(path.dirname(databasePath), { recursive: true });
-
-  if (fs.existsSync(databasePath)) {
-    const fileBuffer = fs.readFileSync(databasePath);
-    db = new SQL.Database(new Uint8Array(fileBuffer));
-  } else {
-    db = new SQL.Database();
-  }
-
-  db.run("PRAGMA foreign_keys = ON");
-
-  db.run(`
-    CREATE TABLE IF NOT EXISTS clients (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      name TEXT NOT NULL,
-      email TEXT,
-      company TEXT,
-      phone TEXT,
-      status TEXT NOT NULL DEFAULT 'Lead',
-      notes TEXT,
-      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-      updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-    )
-  `);
-
-  db.run(`
-    CREATE TABLE IF NOT EXISTS tasks (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      title TEXT NOT NULL,
-      description TEXT,
-      client_id INTEGER,
-      status TEXT NOT NULL DEFAULT 'Pending',
-      priority TEXT NOT NULL DEFAULT 'Medium',
-      due_date TEXT,
-      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-      updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-      FOREIGN KEY (client_id) REFERENCES clients(id) ON DELETE SET NULL
-    )
-  `);
-
-  saveDatabase();
-}
-
-function ensureConnected(): void {
-  if (!db) {
-    throw new Error(
-      "Database is not connected. Call connectDatabase() first."
-    );
-  }
-}
-
-function saveDatabase(): void {
-  ensureConnected();
-
-  const data = db.export();
-  fs.writeFileSync(databasePath, Buffer.from(data));
-}
-
-export function queryAll<T>(
-  sql: string,
-  params: unknown[] = []
-): T[] {
-  ensureConnected();
-
-  const statement = db.prepare(sql);
-
   try {
-    const safeParams = params.map((value) => {
-      if (typeof value === "boolean") {
-        return value ? 1 : 0;
-      }
+    // Check the PostgreSQL connection
+    await pool.query("SELECT 1");
 
-      return value as string | number | null | Uint8Array;
-    });
+    console.log("PostgreSQL database connected successfully.");
 
-    statement.bind(safeParams);
+    // Create clients table
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS clients (
+        id SERIAL PRIMARY KEY,
+        name TEXT NOT NULL,
+        email TEXT,
+        company TEXT,
+        phone TEXT,
+        status TEXT NOT NULL DEFAULT 'Lead',
+        notes TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+      )
+    `);
 
-    const rows: T[] = [];
+    // Create tasks table
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS tasks (
+        id SERIAL PRIMARY KEY,
+        title TEXT NOT NULL,
+        description TEXT,
+        client_id INTEGER REFERENCES clients(id) ON DELETE SET NULL,
+        status TEXT NOT NULL DEFAULT 'Pending',
+        priority TEXT NOT NULL DEFAULT 'Medium',
+        due_date DATE,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+      )
+    `);
 
-    while (statement.step()) {
-      rows.push(statement.getAsObject() as T);
-    }
-
-    return rows;
-  } finally {
-    statement.free();
+    console.log("Database tables are ready.");
+  } catch (error) {
+    console.error("PostgreSQL connection failed:", error);
+    throw error;
   }
 }
 
-export function queryOne<T>(
+export async function queryAll<T>(
   sql: string,
   params: unknown[] = []
-): T | undefined {
-  return queryAll<T>(sql, params)[0];
+): Promise<T[]> {
+  const result = await pool.query(sql, params as any[]);
+  return result.rows as T[];
 }
 
-export function execute(
+export async function queryOne<T>(
   sql: string,
   params: unknown[] = []
-): number {
-  ensureConnected();
-
-  const safeParams = params.map((value) => {
-    if (typeof value === "boolean") {
-      return value ? 1 : 0;
-    }
-
-    return value as string | number | null | Uint8Array;
-  });
-
-  db.run(sql, safeParams);
-
-  const changedRows = db.getRowsModified();
-
-  saveDatabase();
-
-  return changedRows;
+): Promise<T | undefined> {
+  const result = await pool.query(sql, params as any[]);
+  return result.rows[0] as T | undefined;
 }
 
-export function getLastInsertId(): number {
-  const row = queryOne<{ id: number }>(
-    "SELECT last_insert_rowid() AS id"
-  );
-
-  return Number(row?.id ?? 0);
+export async function execute(
+  sql: string,
+  params: unknown[] = []
+): Promise<number> {
+  const result = await pool.query(sql, params as any[]);
+  return result.rowCount ?? 0;
 }

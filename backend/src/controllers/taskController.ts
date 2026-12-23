@@ -1,12 +1,7 @@
 
 import type { Request, Response } from "express";
 import { z } from "zod";
-import {
-  execute,
-  getLastInsertId,
-  queryAll,
-  queryOne
-} from "../config/database.js";
+import { pool, queryAll, queryOne } from "../config/database.js";
 import type { Task } from "../types/index.js";
 
 // Task validation schema
@@ -16,115 +11,94 @@ const taskSchema = z.object({
   client_id: z.number().int().positive().nullable().optional(),
   status: z.enum(["Pending", "In Progress", "Completed"]).optional(),
   priority: z.enum(["Low", "Medium", "High"]).optional(),
-  due_date: z
-    .union([
-      z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
-      z.literal("")
-    ])
-    .nullable()
-    .optional()
+  due_date: z.union([
+    z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    z.literal("")
+  ]).nullable().optional()
 });
 
 const updateTaskSchema = taskSchema.partial();
 
-// Validate task ID
 function validId(value: unknown): number | null {
-  if (typeof value !== "string") {
-    return null;
-  }
+  if (typeof value !== "string") return null;
 
   const id = Number(value);
-
-  if (!Number.isSafeInteger(id) || id <= 0) {
-    return null;
-  }
-
-  return id;
+  return Number.isSafeInteger(id) && id > 0 ? id : null;
 }
 
-// Convert empty values to null
-function nullable(
-  value: string | null | undefined
-): string | null {
+function nullable(value: string | null | undefined): string | null {
   return value && value.length > 0 ? value : null;
 }
 
 // GET all tasks
-export function getTasks(req: Request, res: Response): void {
-  const clientIdParam = req.query.client_id;
+export async function getTasks(req: Request, res: Response): Promise<void> {
+  try {
+    const clientIdParam = req.query.client_id;
 
-  let sql = `
-    SELECT tasks.*, clients.name AS client_name
-    FROM tasks
-    LEFT JOIN clients ON clients.id = tasks.client_id
-  `;
+    let sql = `
+      SELECT tasks.*, clients.name AS client_name
+      FROM tasks
+      LEFT JOIN clients ON clients.id = tasks.client_id
+    `;
 
-  const params: number[] = [];
+    const params: number[] = [];
 
-  if (clientIdParam !== undefined) {
-    if (typeof clientIdParam !== "string") {
-      res.status(400).json({
-        success: false,
-        message: "Invalid client_id"
-      });
-      return;
+    if (clientIdParam !== undefined) {
+      if (typeof clientIdParam !== "string") {
+        res.status(400).json({ success: false, message: "Invalid client_id" });
+        return;
+      }
+
+      const clientId = Number(clientIdParam);
+
+      if (!Number.isSafeInteger(clientId) || clientId < 1) {
+        res.status(400).json({ success: false, message: "Invalid client_id" });
+        return;
+      }
+
+      sql += " WHERE tasks.client_id = $1";
+      params.push(clientId);
     }
 
-    const clientId = Number(clientIdParam);
+    sql += " ORDER BY tasks.created_at DESC, tasks.id DESC";
 
-    if (!Number.isSafeInteger(clientId) || clientId < 1) {
-      res.status(400).json({
-        success: false,
-        message: "Invalid client_id"
-      });
-      return;
-    }
-
-    sql += " WHERE tasks.client_id = ?";
-    params.push(clientId);
+    const tasks = await queryAll(sql, params);
+    res.json({ success: true, data: tasks });
+  } catch (error) {
+    console.error("Get tasks error:", error);
+    res.status(500).json({ success: false, message: "Failed to fetch tasks" });
   }
-
-  sql += " ORDER BY tasks.created_at DESC, tasks.id DESC";
-
-  res.json({
-    success: true,
-    data: queryAll(sql, params)
-  });
 }
 
 // GET task by ID
-export function getTask(req: Request, res: Response): void {
+export async function getTask(req: Request, res: Response): Promise<void> {
   const id = validId(req.params.id);
 
   if (id === null) {
-    res.status(400).json({
-      success: false,
-      message: "Invalid task ID"
-    });
+    res.status(400).json({ success: false, message: "Invalid task ID" });
     return;
   }
 
-  const task = queryOne<Task>(
-    "SELECT * FROM tasks WHERE id = ?",
-    [id]
-  );
+  try {
+    const task = await queryOne<Task>(
+      "SELECT * FROM tasks WHERE id = $1",
+      [id]
+    );
 
-  if (!task) {
-    res.status(404).json({
-      success: false,
-      message: "Task not found"
-    });
-    return;
+    if (!task) {
+      res.status(404).json({ success: false, message: "Task not found" });
+      return;
+    }
+
+    res.json({ success: true, data: task });
+  } catch (error) {
+    console.error("Get task error:", error);
+    res.status(500).json({ success: false, message: "Failed to fetch task" });
   }
-
-  res.json({
-    success: true,
-    data: task
-  });
 }
 
 // CREATE task
-export function createTask(req: Request, res: Response): void {
+export async function createTask(req: Request, res: Response): Promise<void> {
   const parsed = taskSchema.safeParse(req.body);
 
   if (!parsed.success) {
@@ -136,70 +110,52 @@ export function createTask(req: Request, res: Response): void {
     return;
   }
 
-  const data = parsed.data;
+  try {
+    const data = parsed.data;
 
-  if (data.client_id !== undefined && data.client_id !== null) {
-    const client = queryOne<{ id: number }>(
-      "SELECT id FROM clients WHERE id = ?",
-      [data.client_id]
+    if (data.client_id !== undefined && data.client_id !== null) {
+      const client = await queryOne<{ id: number }>(
+        "SELECT id FROM clients WHERE id = $1",
+        [data.client_id]
+      );
+
+      if (!client) {
+        res.status(400).json({
+          success: false,
+          message: "client_id does not match an existing client"
+        });
+        return;
+      }
+    }
+
+    const result = await pool.query(
+      `INSERT INTO tasks
+        (title, description, client_id, status, priority, due_date, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, CURRENT_TIMESTAMP)
+       RETURNING *`,
+      [
+        data.title,
+        nullable(data.description),
+        data.client_id ?? null,
+        data.status ?? "Pending",
+        data.priority ?? "Medium",
+        nullable(data.due_date)
+      ]
     );
 
-    if (!client) {
-      res.status(400).json({
-        success: false,
-        message: "client_id does not match an existing client"
-      });
-      return;
-    }
+    res.status(201).json({ success: true, data: result.rows[0] });
+  } catch (error) {
+    console.error("Create task error:", error);
+    res.status(500).json({ success: false, message: "Failed to create task" });
   }
-
-  execute(
-    `INSERT INTO tasks
-      (title, description, client_id, status, priority, due_date, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)`,
-    [
-      data.title,
-      nullable(data.description),
-      data.client_id ?? null,
-      data.status ?? "Pending",
-      data.priority ?? "Medium",
-      nullable(data.due_date)
-    ]
-  );
-
-  const task = queryOne<Task>(
-    "SELECT * FROM tasks WHERE id = ?",
-    [getLastInsertId()]
-  );
-
-  res.status(201).json({
-    success: true,
-    data: task
-  });
 }
 
 // UPDATE task
-export function updateTask(req: Request, res: Response): void {
+export async function updateTask(req: Request, res: Response): Promise<void> {
   const id = validId(req.params.id);
 
   if (id === null) {
-    res.status(400).json({
-      success: false,
-      message: "Invalid task ID"
-    });
-    return;
-  }
-
-  const existing = queryOne<Task>(
-    "SELECT * FROM tasks WHERE id = ?",
-    [id]
-  );
-
-  if (!existing) {
-    res.status(404).json({
-      success: false,
-      message: "Task not found"
-    });
+    res.status(400).json({ success: false, message: "Invalid task ID" });
     return;
   }
 
@@ -214,71 +170,79 @@ export function updateTask(req: Request, res: Response): void {
     return;
   }
 
-  const data = parsed.data;
-
-  const clientId =
-    data.client_id === undefined
-      ? existing.client_id
-      : data.client_id;
-
-  if (clientId !== null && clientId !== undefined) {
-    const client = queryOne<{ id: number }>(
-      "SELECT id FROM clients WHERE id = ?",
-      [clientId]
+  try {
+    const existing = await queryOne<Task>(
+      "SELECT * FROM tasks WHERE id = $1",
+      [id]
     );
 
-    if (!client) {
-      res.status(400).json({
-        success: false,
-        message: "client_id does not match an existing client"
-      });
+    if (!existing) {
+      res.status(404).json({ success: false, message: "Task not found" });
       return;
     }
+
+    const data = parsed.data;
+
+    const clientId =
+      data.client_id === undefined ? existing.client_id : data.client_id;
+
+    if (clientId !== null && clientId !== undefined) {
+      const client = await queryOne<{ id: number }>(
+        "SELECT id FROM clients WHERE id = $1",
+        [clientId]
+      );
+
+      if (!client) {
+        res.status(400).json({
+          success: false,
+          message: "client_id does not match an existing client"
+        });
+        return;
+      }
+    }
+
+    const result = await pool.query(
+      `UPDATE tasks
+       SET title = $1,
+           description = $2,
+           client_id = $3,
+           status = $4,
+           priority = $5,
+           due_date = $6,
+           updated_at = CURRENT_TIMESTAMP
+       WHERE id = $7
+       RETURNING *`,
+      [
+        data.title ?? existing.title,
+        data.description === undefined
+          ? existing.description
+          : nullable(data.description),
+        clientId ?? null,
+        data.status ?? existing.status,
+        data.priority ?? existing.priority,
+        data.due_date === undefined
+          ? existing.due_date
+          : nullable(data.due_date),
+        id
+      ]
+    );
+
+    res.json({ success: true, data: result.rows[0] });
+  } catch (error) {
+    console.error("Update task error:", error);
+    res.status(500).json({ success: false, message: "Failed to update task" });
   }
-
-  execute(
-    `UPDATE tasks
-     SET title = ?,
-         description = ?,
-         client_id = ?,
-         status = ?,
-         priority = ?,
-         due_date = ?,
-         updated_at = CURRENT_TIMESTAMP
-     WHERE id = ?`,
-    [
-      data.title ?? existing.title,
-      data.description === undefined
-        ? existing.description
-        : nullable(data.description),
-      clientId ?? null,
-      data.status ?? existing.status,
-      data.priority ?? existing.priority,
-      data.due_date === undefined
-        ? existing.due_date
-        : nullable(data.due_date),
-      id
-    ]
-  );
-
-  res.json({
-    success: true,
-    data: queryOne<Task>(
-      "SELECT * FROM tasks WHERE id = ?",
-      [id]
-    )
-  });
 }
 
 // UPDATE task status
-export function updateTaskStatus(req: Request, res: Response): void {
+export async function updateTaskStatus(
+  req: Request,
+  res: Response
+): Promise<void> {
   const id = validId(req.params.id);
 
   if (id === null) {
-    res.status(400).json({
-      success: false,
-      message: "Invalid task ID"
-    });
+    res.status(400).json({ success: false, message: "Invalid task ID" });
     return;
   }
 
@@ -296,106 +260,84 @@ export function updateTaskStatus(req: Request, res: Response): void {
     return;
   }
 
-  const existing = queryOne<Task>(
-    "SELECT * FROM tasks WHERE id = ?",
-    [id]
-  );
+  try {
+    const result = await pool.query(
+      `UPDATE tasks
+       SET status = $1, updated_at = CURRENT_TIMESTAMP
+       WHERE id = $2
+       RETURNING *`,
+      [parsed.data.status, id]
+    );
 
-  if (!existing) {
-    res.status(404).json({
-      success: false,
-      message: "Task not found"
-    });
-    return;
+    if (result.rowCount === 0) {
+      res.status(404).json({ success: false, message: "Task not found" });
+      return;
+    }
+
+    res.json({ success: true, data: result.rows[0] });
+  } catch (error) {
+    console.error("Update task status error:", error);
+    res.status(500).json({ success: false, message: "Failed to update task status" });
   }
-
-  execute(
-    `UPDATE tasks
-     SET status = ?, updated_at = CURRENT_TIMESTAMP
-     WHERE id = ?`,
-    [parsed.data.status, id]
-  );
-
-  res.json({
-    success: true,
-    data: queryOne<Task>(
-      "SELECT * FROM tasks WHERE id = ?",
-      [id]
-    )
-  });
 }
 
 // DELETE task
-export function deleteTask(req: Request, res: Response): void {
+export async function deleteTask(req: Request, res: Response): Promise<void> {
   const id = validId(req.params.id);
 
   if (id === null) {
-    res.status(400).json({
-      success: false,
-      message: "Invalid task ID"
-    });
+    res.status(400).json({ success: false, message: "Invalid task ID" });
     return;
   }
 
-  const existing = queryOne<Task>(
-    "SELECT * FROM tasks WHERE id = ?",
-    [id]
-  );
+  try {
+    const result = await pool.query(
+      "DELETE FROM tasks WHERE id = $1 RETURNING id",
+      [id]
+    );
 
-  if (!existing) {
-    res.status(404).json({
-      success: false,
-      message: "Task not found"
-    });
-    return;
+    if (result.rowCount === 0) {
+      res.status(404).json({ success: false, message: "Task not found" });
+      return;
+    }
+
+    res.json({ success: true, message: "Task deleted successfully" });
+  } catch (error) {
+    console.error("Delete task error:", error);
+    res.status(500).json({ success: false, message: "Failed to delete task" });
   }
-
-  execute("DELETE FROM tasks WHERE id = ?", [id]);
-
-  res.json({
-    success: true,
-    message: "Task deleted successfully"
-  });
 }
 
 // GET workspace summary
-export function getWorkspaceSummary(
+export async function getWorkspaceSummary(
   _req: Request,
   res: Response
-): void {
-  const clients =
-    queryOne<{ total: number }>(
-      "SELECT COUNT(*) AS total FROM clients"
-    )?.total ?? 0;
+): Promise<void> {
+  try {
+    const result = await pool.query(`
+      SELECT
+        (SELECT COUNT(*) FROM clients) AS clients,
+        (SELECT COUNT(*) FROM tasks) AS tasks,
+        (SELECT COUNT(*) FROM tasks WHERE status = 'Pending') AS pending,
+        (SELECT COUNT(*) FROM tasks WHERE status = 'In Progress') AS "inProgress",
+        (SELECT COUNT(*) FROM tasks WHERE status = 'Completed') AS completed
+    `);
 
-  const tasks =
-    queryOne<{ total: number }>(
-      "SELECT COUNT(*) AS total FROM tasks"
-    )?.total ?? 0;
+    const summary = result.rows[0];
 
-  const pending =
-    queryOne<{ total: number }>(
-      "SELECT COUNT(*) AS total FROM tasks WHERE status = 'Pending'"
-    )?.total ?? 0;
-
-  const inProgress =
-    queryOne<{ total: number }>(
-      "SELECT COUNT(*) AS total FROM tasks WHERE status = 'In Progress'"
-    )?.total ?? 0;
-
-  const completed =
-    queryOne<{ total: number }>(
-      "SELECT COUNT(*) AS total FROM tasks WHERE status = 'Completed'"
-    )?.total ?? 0;
-
-  res.json({
-    success: true,
-    data: {
-      clients,
-      tasks,
-      pending,
-      inProgress,
-      completed
-    }
-  });
+    res.json({
+      success: true,
+      data: {
+        clients: Number(summary.clients),
+        tasks: Number(summary.tasks),
+        pending: Number(summary.pending),
+        inProgress: Number(summary.inProgress),
+        completed: Number(summary.completed)
+      }
+    });
+  } catch (error) {
+    console.error("Workspace summary error:", error);
+    res.status(500).json({ success: false, message: "Failed to fetch workspace summary" });
+  }
 }
+

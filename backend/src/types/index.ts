@@ -1,6 +1,18 @@
-export type ClientStatus = "Lead" | "Active" | "Inactive";
-export type TaskStatus = "Pending" | "In Progress" | "Completed";
-export type TaskPriority = "Low" | "Medium" | "High";
+export type ClientStatus =
+  | "Lead"
+  | "Onboarding"
+  | "Active"
+  | "Inactive";
+
+export type TaskStatus =
+  | "Pending"
+  | "In Progress"
+  | "Completed";
+
+export type TaskPriority =
+  | "Low"
+  | "Medium"
+  | "High";
 
 export interface Client {
   id: number;
